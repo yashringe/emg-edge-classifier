@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python tests and pipeline
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Unit tests
+        run: pytest -q
+      - name: Run pipeline (fails if accuracy gates are not met)
+        run: python scripts/run_pipeline.py --out build/pipeline
+      - name: Summary
+        run: cat build/pipeline/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-output
+          path: build/pipeline
+
+  edge:
+    name: C runtime (strict warnings, sanitizers)
+    needs: python
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pipeline-output
+          path: build/pipeline
+      - name: Build and test with -Werror
+        run: make -C edge test PIPE=../build/pipeline
+      - name: Build and test with AddressSanitizer and UBSan
+        run: make -C edge clean && make -C edge SAN=1 test PIPE=../build/pipeline
