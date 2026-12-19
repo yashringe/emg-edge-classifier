@@ -36,8 +36,17 @@ class Predictor:
         return (h @ self.W2.T + self.b2).astype(np.float32)
 
     def predict(self, features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return (labels, probabilities). Labels are UNKNOWN when below threshold."""
-        probs = _softmax(self.logits(features))
+        """Return (labels, probabilities). Labels are UNKNOWN when below threshold.
+
+        Rows whose features or logits are not finite (NaN or infinity in the
+        signal) are UNKNOWN with all probabilities 0, matching the C runtime.
+        """
+        with np.errstate(invalid="ignore", over="ignore"):
+            logits = self.logits(features)
+            bad = ~np.isfinite(logits).all(axis=1)
+            safe = np.where(bad[:, None], 0.0, logits).astype(np.float32)
+            probs = _softmax(safe)
+        probs[bad] = 0.0
         labels = probs.argmax(axis=1).astype(np.int64)
-        labels[probs.max(axis=1) < self.conf_thr] = UNKNOWN
+        labels[(probs.max(axis=1) < self.conf_thr) | bad] = UNKNOWN
         return labels, probs

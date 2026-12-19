@@ -1,4 +1,5 @@
 import json
+import struct
 
 import numpy as np
 import pytest
@@ -7,6 +8,7 @@ from emg_edge.config import GESTURES, N_CH, N_CLASSES, UNKNOWN, WIN, ZC_THR
 from emg_edge.export import (
     build_quantized,
     from_bytes,
+    sha256_hex,
     to_bytes,
     verify_digest,
     write_model,
@@ -119,7 +121,7 @@ def test_model_round_trips_through_bytes():
 
 def test_truncated_or_padded_model_is_rejected():
     data = to_bytes(_small_model())
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         from_bytes(data[:-1])
     with pytest.raises(ValueError):
         from_bytes(data + b"\x00")
@@ -133,6 +135,44 @@ def test_digest_detects_a_single_flipped_bit(tmp_path):
     tampered = bytearray(data)
     tampered[100] ^= 0x01
     assert not verify_digest(bytes(tampered), digest_path.read_text())
+
+
+@pytest.mark.parametrize(
+    "offset, value, what",
+    [
+        (8, struct.pack("<I", 200), "channel count"),
+        (16, struct.pack("<I", 0), "hidden size"),
+        (28, struct.pack("<f", 1.5), "confidence threshold"),
+        (24, struct.pack("<f", float("nan")), "zero-crossing threshold"),
+        (32, struct.pack("<f", float("nan")), "mean"),
+    ],
+)
+def test_out_of_range_or_non_finite_model_is_rejected(offset, value, what):
+    data = bytearray(to_bytes(_small_model()))
+    data[offset:offset + len(value)] = value
+    with pytest.raises(ValueError):
+        from_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("text", ["", "   \n", "abc  model.bin", "g" * 64 + "  model.bin"])
+def test_malformed_digest_text_is_rejected_not_crashing(text):
+    assert not verify_digest(b"anything", text)
+
+
+def test_upper_case_digest_is_accepted():
+    data = to_bytes(_small_model())
+    assert verify_digest(data, sha256_hex(data).upper() + "  model.bin\n")
+
+
+def test_non_finite_input_gives_unknown_with_zero_probability():
+    predictor = Predictor.from_quantized(_small_model())
+    features = np.zeros((3, N_CH * 4), dtype=np.float32)
+    features[0, 0] = np.nan
+    features[1, 5] = np.inf
+    labels, probs = predictor.predict(features)
+    assert labels[0] == UNKNOWN and labels[1] == UNKNOWN
+    assert probs[0].sum() == 0.0 and probs[1].sum() == 0.0
+    assert np.isclose(probs[2].sum(), 1.0)
 
 
 # ---- end to end -----------------------------------------------------------
