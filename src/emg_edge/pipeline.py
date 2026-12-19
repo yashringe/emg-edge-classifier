@@ -6,8 +6,9 @@ Writes into the output directory:
   golden/expected.txt            label, probability and logits the runtime must match
   metrics.json, report.md        accuracy, quantisation drop, robustness
 
-The run fails (non-zero exit) if the float model is too weak or quantisation
-costs too much accuracy, so a green CI run means the model is usable.
+The run fails (non-zero exit) if the float model is too weak, quantisation
+costs too much accuracy, or one dead channel breaks the model, so a green CI
+run means the model is usable.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .augment import with_channel_dropout
 from .config import GESTURES, N_CH, N_CLASSES, N_HIDDEN, UNKNOWN, WIN
 from .export import build_quantized, write_model
 from .features import windows_features
@@ -29,6 +31,8 @@ from .synth import make_windows
 
 MIN_FLOAT_ACCURACY = 0.90
 MAX_QUANT_DROP = 0.02
+MIN_DROPOUT_ACCURACY = 0.85   # worst single dead channel
+DROPOUT_COPIES = 1
 NOISE_SIGMAS = (0.02, 0.05, 0.10)
 GOLDEN_WINDOWS = 16
 
@@ -38,17 +42,18 @@ def _accuracy(pred: np.ndarray, y: np.ndarray) -> float:
 
 
 def run(out_dir: Path, *, n_train: int = 400, n_test: int = 200, seed: int = 0,
-        epochs: int = 60) -> dict:
+        epochs: int = 60, dropout_copies: int = DROPOUT_COPIES) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     x_train, y_train = make_windows(n_train, seed)
     x_test, y_test = make_windows(n_test, seed + 1)
-    f_train = windows_features(x_train)
+    x_fit, y_fit = with_channel_dropout(x_train, y_train, dropout_copies, seed + 3)
+    f_train = windows_features(x_fit)
     f_test = windows_features(x_test)
 
     mlp = MLP(f_train.shape[1], N_HIDDEN, N_CLASSES, seed=seed)
-    loss = mlp.fit(f_train, y_train, epochs=epochs, seed=seed)
+    loss = mlp.fit(f_train, y_fit, epochs=epochs, seed=seed)
 
     float_pred = Predictor.from_mlp(mlp).logits(f_test).argmax(axis=1)
     acc_float = _accuracy(float_pred, y_test)
@@ -87,6 +92,7 @@ def run(out_dir: Path, *, n_train: int = 400, n_test: int = 200, seed: int = 0,
         "train_windows": int(len(y_train)),
         "test_windows": int(len(y_test)),
         "epochs": epochs,
+        "channel_dropout_copies": dropout_copies,
         "final_train_loss": round(loss[-1], 6),
         "accuracy_float32": round(acc_float, 4),
         "accuracy_int8_weights": round(acc_int8, 4),
@@ -99,6 +105,7 @@ def run(out_dir: Path, *, n_train: int = 400, n_test: int = 200, seed: int = 0,
         "gates": {
             "min_float_accuracy": MIN_FLOAT_ACCURACY,
             "max_quantisation_drop": MAX_QUANT_DROP,
+            "min_channel_dropout_accuracy": MIN_DROPOUT_ACCURACY,
         },
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
@@ -138,6 +145,7 @@ pipeline works end to end; they do not show clinical performance.
 |---|---|
 | Gestures | {", ".join(GESTURES)} |
 | Train / test windows | {m["train_windows"]} / {m["test_windows"]} |
+| Channel-dropout copies in training | {m["channel_dropout_copies"]} |
 | Accuracy, float32 | {m["accuracy_float32"]:.4f} |
 | Accuracy, int8 weights | {m["accuracy_int8_weights"]:.4f} |
 | Quantisation drop | {m["quantisation_drop"]:.4f} |
@@ -164,6 +172,10 @@ def _check_gates(m: dict) -> list[str]:
     if m["quantisation_drop"] > MAX_QUANT_DROP:
         problems.append(
             f"quantisation drop {m['quantisation_drop']:.4f} above {MAX_QUANT_DROP}")
+    worst = m["robustness"]["channel_dropout_min"]
+    if worst < MIN_DROPOUT_ACCURACY:
+        problems.append(
+            f"accuracy with the worst dead channel {worst:.4f} below {MIN_DROPOUT_ACCURACY}")
     return problems
 
 
@@ -172,12 +184,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=Path("build/pipeline"))
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--quick", action="store_true", help="small run for smoke tests")
+    parser.add_argument("--dropout-copies", type=int, default=DROPOUT_COPIES,
+                        help="training copies with one dead channel (0 = no augmentation)")
     args = parser.parse_args(argv)
 
     if args.quick:
-        metrics = run(args.out, n_train=60, n_test=30, seed=args.seed, epochs=15)
+        metrics = run(args.out, n_train=60, n_test=30, seed=args.seed, epochs=15,
+                      dropout_copies=args.dropout_copies)
     else:
-        metrics = run(args.out, seed=args.seed)
+        metrics = run(args.out, seed=args.seed, dropout_copies=args.dropout_copies)
 
     print(json.dumps(metrics, indent=2))
     problems = _check_gates(metrics)

@@ -4,6 +4,7 @@ import struct
 import numpy as np
 import pytest
 
+from emg_edge.augment import with_channel_dropout
 from emg_edge.config import GESTURES, N_CH, N_CLASSES, UNKNOWN, WIN, ZC_THR
 from emg_edge.export import (
     build_quantized,
@@ -173,6 +174,22 @@ def test_non_finite_input_gives_unknown_with_zero_probability():
     assert labels[0] == UNKNOWN and labels[1] == UNKNOWN
     assert probs[0].sum() == 0.0 and probs[1].sum() == 0.0
     assert np.isclose(probs[2].sum(), 1.0)
+
+
+def test_channel_dropout_zeroes_exactly_one_channel_per_copy():
+    windows, labels = make_windows(4, seed=0)
+    x, y = with_channel_dropout(windows, labels, copies=2, seed=1)
+    n = len(windows)
+    assert x.shape == (3 * n, WIN, N_CH) and np.array_equal(y, np.tile(labels, 3))
+    assert np.array_equal(x[:n], windows)
+    dead = (np.abs(x[n:]).sum(axis=1) == 0.0)
+    assert (dead.sum(axis=1) == 1).all()
+
+
+def test_channel_dropout_rejects_negative_copies():
+    windows, labels = make_windows(2, seed=0)
+    with pytest.raises(ValueError):
+        with_channel_dropout(windows, labels, copies=-1, seed=0)
 
 
 # ---- end to end -----------------------------------------------------------
