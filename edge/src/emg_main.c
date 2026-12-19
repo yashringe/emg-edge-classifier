@@ -1,12 +1,17 @@
 /*
  * emg_infer: classify consecutive EMG windows read as text.
  *
- * Input: one sample per line, n_ch floats separated by spaces. Every EMG_WIN
- * lines form one window. Blank lines and lines starting with '#' are skipped.
+ * Input: one sample per line, exactly n_ch finite floats separated by spaces.
+ * Every EMG_WIN lines form one window. Blank lines and lines starting with '#'
+ * are skipped. Malformed input (too few or too many values, NaN, infinity,
+ * lines longer than the buffer) stops the program with status 1 instead of
+ * being guessed at.
  *
  * The model is loaded only if its SHA-256 matches the digest file. A mismatch
  * exits with status 3 and nothing is classified.
  */
+#include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,20 +71,39 @@ int main(int argc, char **argv) {
     char line[1024];
     int status = 0;
 
+    size_t line_no = 0;
     while (fgets(line, sizeof line, in) != NULL) {
-        if (line[0] == '\n' || line[0] == '#' || line[0] == '\0') continue;
+        line_no++;
+        size_t n = strlen(line);
+        if (n == sizeof line - 1 && line[n - 1] != '\n' && !feof(in)) {
+            fprintf(stderr, "line %zu: longer than %zu characters\n", line_no, sizeof line - 2);
+            status = 1;
+            goto done;
+        }
+        if (line[0] == '\n' || line[0] == '\r' || line[0] == '#' || line[0] == '\0') continue;
 
         char *p = line;
         for (uint32_t c = 0; c < nch; c++) {
             char *end = NULL;
             float v = strtof(p, &end);
             if (end == p) {
-                fprintf(stderr, "sample %zu: expected %u values\n", filled, (unsigned)nch);
+                fprintf(stderr, "line %zu: expected %u values\n", line_no, (unsigned)nch);
+                status = 1;
+                goto done;
+            }
+            if (!isfinite(v)) {
+                fprintf(stderr, "line %zu: value %u is not a finite number\n", line_no, (unsigned)c + 1);
                 status = 1;
                 goto done;
             }
             window[filled * nch + c] = v;
             p = end;
+        }
+        while (isspace((unsigned char)*p)) p++;
+        if (*p != '\0') {
+            fprintf(stderr, "line %zu: more than %u values\n", line_no, (unsigned)nch);
+            status = 1;
+            goto done;
         }
         filled++;
 

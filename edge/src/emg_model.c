@@ -74,7 +74,10 @@ emg_status emg_model_parse(const uint8_t *data, size_t len, emg_model *m) {
     m->conf_thr = conf_thr;
 
     const uint8_t *p = data + HEADER_SIZE;
-    for (size_t i = 0; i < n_in; i++, p += 4) m->mean[i] = rd_f32(p);
+    for (size_t i = 0; i < n_in; i++, p += 4) {
+        m->mean[i] = rd_f32(p);
+        if (!isfinite(m->mean[i])) return EMG_ERR_FORMAT;
+    }
     for (size_t i = 0; i < n_in; i++, p += 4) {
         m->std[i] = rd_f32(p);
         if (!is_positive_finite(m->std[i])) return EMG_ERR_FORMAT;
@@ -142,12 +145,19 @@ emg_status emg_model_load(const char *model_path, const char *digest_path, emg_m
 
     /* Expected form: "<64 hex chars>  model.bin". Only the hex part is compared. */
     int digest_ok = digest_len >= 64 && (digest_len == 64 || isspace(digest_bytes[64]));
+    for (size_t i = 0; i < 64 && digest_ok; i++) {
+        if (!isxdigit(digest_bytes[i])) digest_ok = 0;
+    }
     if (digest_ok) {
         char actual[65];
         emg_sha256_hex(data, len, actual);
-        for (size_t i = 0; i < 64 && digest_ok; i++) {
-            if (actual[i] != (char)tolower(digest_bytes[i])) digest_ok = 0;
+        /* Compare every character so the time taken does not depend on where
+           the first difference is. */
+        unsigned diff = 0;
+        for (size_t i = 0; i < 64; i++) {
+            diff |= (unsigned)(actual[i] ^ (char)tolower(digest_bytes[i]));
         }
+        digest_ok = (diff == 0);
     }
     free(digest_bytes);
     if (!digest_ok) {
@@ -191,12 +201,22 @@ void emg_classify(const emg_model *m, const float *window, float *logits,
                   int *label, float *prob) {
     const size_t n_in = (size_t)m->n_ch * EMG_FEATS_PER_CH;
 
+    /* Fail safe: if the window holds NaN or infinity, or a value so large that
+       a feature overflows, do not guess. ReLU would turn NaN into 0 and the
+       network would then answer from its biases alone. */
+    *label = EMG_UNKNOWN;
+    *prob = 0.0f;
+    if (logits != NULL) {
+        for (uint32_t k = 0; k < m->n_out; k++) logits[k] = 0.0f;
+    }
+
     float feat[EMG_MAX_IN];
     emg_features(m, window, feat);
 
     float x[EMG_MAX_IN];
     for (size_t i = 0; i < n_in; i++) {
         x[i] = (feat[i] - m->mean[i]) / m->std[i];
+        if (!isfinite(x[i])) return;
     }
 
     float h[EMG_MAX_HIDDEN];
@@ -216,7 +236,10 @@ void emg_classify(const emg_model *m, const float *window, float *logits,
             acc += ((float)m->q2[k][j] * m->s2) * h[j];
         }
         out[k] = acc + m->b2[k];
-        if (logits != NULL) logits[k] = out[k];
+        if (!isfinite(out[k])) return;
+    }
+    if (logits != NULL) {
+        for (uint32_t k = 0; k < m->n_out; k++) logits[k] = out[k];
     }
 
     float max_logit = out[0];

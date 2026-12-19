@@ -6,6 +6,7 @@
  * WINDOWS.txt and EXPECTED.txt are written by the Python pipeline, so this
  * also checks that the C code agrees with the reference implementation.
  */
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -131,7 +132,36 @@ static void test_load_and_integrity(const char *model, const char *digest, const
         magic_bad[0] = 'X';
         CHECK(emg_model_parse(magic_bad, sizeof magic_bad, &m) == EMG_ERR_FORMAT, "bad magic refused");
         CHECK(emg_model_parse(full, full_len, &m) == EMG_OK, "untouched model parses");
+
+        /* A NaN in the standardisation mean (offset 32) must be refused. */
+        uint8_t saved[4];
+        memcpy(saved, full + 32, 4);
+        const uint8_t nan_bits[4] = {0x00, 0x00, 0xc0, 0x7f};
+        memcpy(full + 32, nan_bits, 4);
+        CHECK(emg_model_parse(full, full_len, &m) == EMG_ERR_FORMAT, "NaN mean refused");
+        memcpy(full + 32, saved, 4);
         free(full);
+    }
+
+    /* The digest file must hold 64 hex characters. Upper case is accepted. */
+    size_t dlen = 0;
+    uint8_t *dbytes = read_all(digest, &dlen);
+    CHECK(dbytes != NULL && dlen >= 64, "read digest");
+    if (dbytes != NULL && dlen >= 64) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/upper.sha256", scratch);
+        uint8_t upper[64];
+        for (size_t i = 0; i < 64; i++) upper[i] = (uint8_t)toupper(dbytes[i]);
+        CHECK(write_all(path, upper, 64), "write upper-case digest");
+        CHECK(emg_model_load(model, path, &m) == EMG_OK, "upper-case digest accepted");
+
+        snprintf(path, sizeof path, "%s/nonhex.sha256", scratch);
+        uint8_t nonhex[64];
+        memcpy(nonhex, dbytes, 64);
+        nonhex[10] = 'g';
+        CHECK(write_all(path, nonhex, 64), "write non-hex digest");
+        CHECK(emg_model_load(model, path, &m) == EMG_ERR_DIGEST, "non-hex digest refused");
+        free(dbytes);
     }
 }
 
@@ -199,6 +229,31 @@ static void test_golden(const char *model, const char *digest, const char *windo
            windows_checked, label_mismatches, (double)max_logit_error);
 }
 
+static void test_fail_safe(const char *model, const char *digest) {
+    emg_model m;
+    CHECK(emg_model_load(model, digest, &m) == EMG_OK, "load model for fail-safe test");
+
+    static float window[EMG_WIN * EMG_MAX_CH];
+    float logits[EMG_MAX_OUT];
+    int label = 0;
+    float prob = 1.0f;
+
+    for (size_t i = 0; i < sizeof window / sizeof window[0]; i++) window[i] = 0.1f;
+    window[3] = NAN;
+    emg_classify(&m, window, logits, &label, &prob);
+    CHECK(label == EMG_UNKNOWN && prob == 0.0f, "NaN sample gives unknown with probability 0");
+
+    window[3] = INFINITY;
+    label = 0;
+    emg_classify(&m, window, logits, &label, &prob);
+    CHECK(label == EMG_UNKNOWN && prob == 0.0f, "infinite sample gives unknown");
+
+    window[3] = 1e30f; /* finite, but its square overflows the RMS feature */
+    label = 0;
+    emg_classify(&m, window, logits, &label, &prob);
+    CHECK(label == EMG_UNKNOWN && prob == 0.0f, "overflowing sample gives unknown");
+}
+
 int main(int argc, char **argv) {
     if (argc != 6) {
         fprintf(stderr, "usage: %s MODEL.bin MODEL.sha256 WINDOWS.txt EXPECTED.txt SCRATCH_DIR\n",
@@ -209,6 +264,7 @@ int main(int argc, char **argv) {
     test_sha256();
     test_features();
     test_load_and_integrity(argv[1], argv[2], argv[5]);
+    test_fail_safe(argv[1], argv[2]);
     test_golden(argv[1], argv[2], argv[3], argv[4]);
 
     if (failures != 0) {

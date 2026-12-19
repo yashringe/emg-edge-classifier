@@ -48,7 +48,9 @@ emg_status emg_model_load(const char *model_path, const char *digest_path, emg_m
 void emg_features(const emg_model *m, const float *window, float *feat);
 
 /* Run the network. logits (n_out values) may be NULL. label is EMG_UNKNOWN when
-   the top probability is below conf_thr. prob receives the top probability. */
+   the top probability is below conf_thr. prob receives the top probability.
+   If the window contains NaN, infinity or values large enough to overflow a
+   feature, label is EMG_UNKNOWN, prob is 0 and logits are 0. */
 void emg_classify(const emg_model *m, const float *window, float *logits,
                   int *label, float *prob);
 
